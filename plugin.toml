@@ -1,0 +1,7 @@
+id = "token-usage"
+name = "Token Usage"
+version = "1.0.0"
+contract = "1.22"
+entry = "gui/init.ts"
+description = "Show OpenCode token usage for rolling windows and lifetime"
+capabilities = ["server-rpc"]

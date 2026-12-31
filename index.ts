@@ -14,16 +14,27 @@ const WINDOWS = [
   { id: "365d", label: "last 365 days", ms: 365 * DAY_MS },
 ] as const
 
-/** The events carrying usage deltas — step.ended/step.failed/compaction.ended are per-call
- * deltas; usage.recorded is the durable delta (projector-applied) on versions that emit it.
- * NOT usage.updated: that one broadcasts the session's CUMULATIVE total after every step,
- * and summing snapshots alongside deltas went quadratic (8.4B fake tokens in 24h). The
- * subscribe `types` filter is also ignored by 2.1.0, so consume() re-checks this list. */
+/** The public events that carry per-call usage deltas.
+ *
+ * NOT usage.updated: that one broadcasts the session's CUMULATIVE total after every
+ * step, and summing snapshots alongside deltas went quadratic (8.4B fake tokens in 24h).
+ *
+ * NOT usage.recorded either: since 2.7.0 it is internal, absent from the host's
+ * EventManifest.Server, and the host silently drops it (with a warning) even though
+ * it is the source for step, title, generate, and compaction usage. Its usage is
+ * repeated on the public step and compaction events below: compaction.ended and
+ * compaction.failed carry the total across every compaction call, the same figures
+ * the projector applies.
+ *
+ * Title and generate usage therefore never reaches event subscribers; buildReport()
+ * reconciles lifetime totals against the host's own per-session accounting, which
+ * includes them. The subscribe `types` filter is also ignored by 2.1.0, so consume()
+ * re-checks this list. */
 const USAGE_EVENTS = [
   "session.step.ended",
   "session.step.failed",
-  "session.usage.recorded",
   "session.compaction.ended",
+  "session.compaction.failed",
 ] as const
 
 const FLUSH_DELAY_MS = 2_000
@@ -85,8 +96,20 @@ const emptyTotals = (): Totals => ({
 
 const emptyLifetime = (): Lifetime => ({ seeded: false, since: 0, ...emptyTotals() })
 
+const TOKEN_KEYS = ["input", "output", "reasoning", "cacheRead", "cacheWrite"] as const
+
 const sum = (value: Totals): number =>
   value.input + value.output + value.reasoning + value.cacheRead + value.cacheWrite
+
+const addTotals = (target: Totals, source: Totals): void => {
+  target.input += source.input
+  target.output += source.output
+  target.reasoning += source.reasoning
+  target.cacheRead += source.cacheRead
+  target.cacheWrite += source.cacheWrite
+  target.cost += source.cost
+  target.calls += source.calls
+}
 
 const addRecord = (target: Totals, record: Stored): void => {
   target.input += num(record[1])
@@ -141,7 +164,7 @@ const decodeLifetime = (value: unknown): Lifetime | undefined => {
   }
 }
 
-/** Maps a usage event to a record; steps without usage (failed before the provider answered) are skipped. */
+/** Maps a usage event to a record; events without usage (a step or compaction that failed before the provider answered) are skipped. */
 const toRecord = (event: UsageEventShape): Stored | undefined => {
   const tokens = event.data?.tokens
   const cost = event.data?.cost
@@ -232,7 +255,11 @@ export default Plugin.define({
     const buildReport = async (): Promise<Report> => {
       await flush()
       const now = Date.now()
-      const records: Stored[] = []
+
+      // Hourly rows, grouped by location: raw window sums plus the total of every
+      // retained record (the scaling base, so a window can never exceed lifetime).
+      type DayGroup = { windows: Totals[]; all: Totals; first: number }
+      const days = new Map<string, DayGroup>()
       let cursor: string | undefined
       for (;;) {
         const page = await ctx.storage.scan({
@@ -243,25 +270,27 @@ export default Plugin.define({
         for (const entry of page.entries) {
           const stored = decodeRecords(entry.value)
           if (stored === undefined) continue
-          for (const record of stored) records.push(record)
+          const loc = entry.key.slice("day/".length).split("/")[0]
+          let group = days.get(loc)
+          if (group === undefined) {
+            group = { windows: WINDOWS.map(() => emptyTotals()), all: emptyTotals(), first: 0 }
+            days.set(loc, group)
+          }
+          for (const record of stored) {
+            if (record[0] > 0 && (group.first === 0 || record[0] < group.first)) group.first = record[0]
+            addRecord(group.all, record)
+            for (let index = 0; index < WINDOWS.length; index++) {
+              if (record[0] >= now - WINDOWS[index].ms) addRecord(group.windows[index], record)
+            }
+          }
         }
         if (page.next === undefined) break
         cursor = page.next
       }
 
-      const windows: WindowStat[] = []
-      for (const spec of WINDOWS) {
-        const cutoff = now - spec.ms
-        const totals = emptyTotals()
-        for (const record of records) {
-          if (record[0] >= cutoff) addRecord(totals, record)
-        }
-        windows.push({ id: spec.id, label: spec.label, total: sum(totals), ...totals })
-      }
-
-      const lifetime = emptyTotals()
-      let since = 0
-      let seeded = false
+      // Lifetime accumulators (pre-install seed + every recorded event) per location.
+      type LifetimeGroup = { totals: Totals; since: number; seeded: boolean }
+      const lifetimes = new Map<string, LifetimeGroup>()
       cursor = undefined
       for (;;) {
         const page = await ctx.storage.scan({
@@ -272,24 +301,163 @@ export default Plugin.define({
         for (const entry of page.entries) {
           const stored = decodeLifetime(entry.value)
           if (stored === undefined) continue
-          lifetime.input += stored.input
-          lifetime.output += stored.output
-          lifetime.reasoning += stored.reasoning
-          lifetime.cacheRead += stored.cacheRead
-          lifetime.cacheWrite += stored.cacheWrite
-          lifetime.cost += stored.cost
-          lifetime.calls += stored.calls
-          if (stored.seeded) seeded = true
-          if (stored.since > 0 && (since === 0 || stored.since < since)) since = stored.since
+          const loc = entry.key.slice(metaPrefix.length)
+          const group = lifetimes.get(loc) ?? { totals: emptyTotals(), since: 0, seeded: false }
+          group.totals.input += stored.input
+          group.totals.output += stored.output
+          group.totals.reasoning += stored.reasoning
+          group.totals.cacheRead += stored.cacheRead
+          group.totals.cacheWrite += stored.cacheWrite
+          group.totals.cost += stored.cost
+          group.totals.calls += stored.calls
+          if (stored.seeded) group.seeded = true
+          if (stored.since > 0 && (group.since === 0 || stored.since < group.since)) group.since = stored.since
+          lifetimes.set(loc, group)
         }
         if (page.next === undefined) break
         cursor = page.next
       }
+
+      // The host's own per-session accounting: each surviving session's cumulative
+      // tokens and cost, which include title, generate, and compaction usage and
+      // exclude deleted sessions. Grouped by the same location hash as the rows.
+      type AuthGroup = { totals: Totals; since: number; windows: Totals[] }
+      let authoritative: Map<string, AuthGroup> | undefined = new Map()
+      try {
+        let pages = 0
+        let sessionsCursor: string | undefined
+        for (;;) {
+          const page = await ctx.session.list({
+            limit: PAGE,
+            ...(sessionsCursor === undefined ? {} : { cursor: sessionsCursor }),
+          })
+          for (const session of page.data) {
+            const directory = session.location?.directory
+            if (typeof directory !== "string" || directory === "") continue
+            const loc = locationKey(directory, session.location?.workspaceID)
+            const tokens = session.tokens
+            const input = num(tokens?.input)
+            const output = num(tokens?.output)
+            const reasoning = num(tokens?.reasoning)
+            const cacheRead = num(tokens?.cache?.read)
+            const cacheWrite = num(tokens?.cache?.write)
+            const cost = num(session.cost)
+            const stored = authoritative.get(loc)
+            const group = stored ?? { totals: emptyTotals(), since: 0, windows: WINDOWS.map(() => emptyTotals()) }
+            group.totals.input += input
+            group.totals.output += output
+            group.totals.reasoning += reasoning
+            group.totals.cacheRead += cacheRead
+            group.totals.cacheWrite += cacheWrite
+            group.totals.cost += cost
+            const created = num(session.time?.created)
+            const updated = num(session.time?.updated) || created
+            const used = input + output + reasoning + cacheRead + cacheWrite > 0 || cost > 0
+            if (used && created > 0 && (group.since === 0 || created < group.since)) group.since = created
+            // Fallback timing for a location with no hourly rows: place each session's
+            // total at its last update. Only used when the location has no day rows.
+            for (let index = 0; index < WINDOWS.length; index++) {
+              if (updated >= now - WINDOWS[index].ms) {
+                const bucket = group.windows[index]
+                bucket.input += input
+                bucket.output += output
+                bucket.reasoning += reasoning
+                bucket.cacheRead += cacheRead
+                bucket.cacheWrite += cacheWrite
+                bucket.cost += cost
+              }
+            }
+            authoritative.set(loc, group)
+          }
+          if (page.data.length === 0 || ++pages > 500) break
+          const next = page.cursor?.next
+          if (next === undefined || next === "" || next === sessionsCursor) break
+          sessionsCursor = next
+        }
+      } catch (error) {
+        console.error(LOG, "session reconciliation failed", error)
+        authoritative = undefined
+      }
+
+      const windowSums = WINDOWS.map(() => emptyTotals())
+      const lifetime = emptyTotals()
+      let since = 0
+      let seeded = false
+
+      if (authoritative === undefined) {
+        // Fallback: the session list could not be read, so report raw recorded sums.
+        for (const group of days.values()) {
+          for (let index = 0; index < WINDOWS.length; index++) addTotals(windowSums[index], group.windows[index])
+          if (group.first > 0 && (since === 0 || group.first < since)) since = group.first
+        }
+        for (const group of lifetimes.values()) {
+          addTotals(lifetime, group.totals)
+          if (group.seeded) seeded = true
+          if (group.since > 0 && (since === 0 || group.since < since)) since = group.since
+        }
+      } else {
+        const locs = new Set<string>([...days.keys(), ...lifetimes.keys(), ...authoritative.keys()])
+        for (const loc of locs) {
+          const group = lifetimes.get(loc)
+          const day = days.get(loc)
+          const auth = authoritative.get(loc)
+          if (group?.seeded === true) seeded = true
+          if (group !== undefined && group.since > 0 && (since === 0 || group.since < since)) since = group.since
+          if (day !== undefined && day.first > 0 && (since === 0 || day.first < since)) since = day.first
+          if (auth !== undefined && auth.since > 0 && (since === 0 || auth.since < since)) since = auth.since
+
+          // Lifetime is exactly the authoritative session accounting for this location.
+          const target = auth?.totals ?? emptyTotals()
+          lifetime.input += target.input
+          lifetime.output += target.output
+          lifetime.reasoning += target.reasoning
+          lifetime.cacheRead += target.cacheRead
+          lifetime.cacheWrite += target.cacheWrite
+          lifetime.cost += target.cost
+          lifetime.calls += group?.totals.calls ?? 0
+
+          // Timing comes from recorded events, corrected per location so its lifetime
+          // equals the authoritative total: deleted sessions drop out and usage the
+          // events never showed (title, generate, a missed compaction) is spread
+          // across the recorded history. Each token category is scaled by its own
+          // recorded total, so the 365-day window matches lifetime whenever all kept
+          // rows fall inside it. A location with no hourly rows (only session totals,
+          // such as pre-install history from elsewhere) falls back to placing each
+          // session's total at its last update.
+          if (day === undefined) {
+            if (auth !== undefined) {
+              for (let index = 0; index < WINDOWS.length; index++) addTotals(windowSums[index], auth.windows[index])
+            }
+            continue
+          }
+          const costBase = day.all.cost
+          for (let index = 0; index < WINDOWS.length; index++) {
+            const raw = day.windows[index]
+            const targetSum = windowSums[index]
+            for (const key of TOKEN_KEYS) {
+              targetSum[key] += day.all[key] > 0 ? (raw[key] * target[key]) / day.all[key] : 0
+            }
+            targetSum.cost += costBase > 0 ? (raw.cost * target.cost) / costBase : 0
+            targetSum.calls += raw.calls
+          }
+        }
+        for (const total of windowSums) {
+          for (const key of TOKEN_KEYS) total[key] = Math.max(0, Math.round(total[key]))
+          total.calls = Math.round(total.calls)
+        }
+      }
+
+      const windows: WindowStat[] = WINDOWS.map((spec, index) => ({
+        id: spec.id,
+        label: spec.label,
+        total: sum(windowSums[index]),
+        ...windowSums[index],
+      }))
       windows.push({ id: "lifetime", label: "lifetime", total: sum(lifetime), ...lifetime })
 
       if (since === 0) {
-        for (const record of records) {
-          if (record[0] > 0 && (since === 0 || record[0] < since)) since = record[0]
+        for (const group of days.values()) {
+          if (group.first > 0 && (since === 0 || group.first < since)) since = group.first
         }
       }
 

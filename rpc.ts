@@ -3,8 +3,11 @@ import { Rpc } from "@opencode/plugin/rpc"
 /**
  * Token usage totals for one window.
  * `total` is input + output + reasoning + cacheRead + cacheWrite.
- * `calls` counts recorded usage events (lifetime call counts start at plugin install,
- * while lifetime token/cost totals include pre-install session history).
+ * `calls` counts recorded usage events (lifetime call counts start at plugin install).
+ * Lifetime token and cost totals are reconciled against the host's per-session
+ * accounting (the same totals sessions show, including title/generate/compaction
+ * usage); rolling windows are the recorded event timing scaled per location to
+ * that lifetime total.
  */
 export interface WindowStat {
   readonly id: string
